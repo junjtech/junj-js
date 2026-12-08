@@ -1,0 +1,10 @@
+{
+  "name": "junj-js",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/lsm-v5.test.js"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}
