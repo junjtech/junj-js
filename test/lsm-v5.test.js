@@ -1,5 +1,5 @@
 /**
- * lsm-v5.7 提交路径回归。
+ * lsm-v5.8 提交路径回归。
  * 运行：npm install && npm test
  */
 const test = require("node:test");
@@ -53,19 +53,29 @@ function page({ maxlength = "400", novalidate = true, required = false, extra = 
   </body></html>`;
 }
 
-async function boot({ html, config, landing, url } = {}) {
+function assertNoHidden(text) {
+  const value = text == null ? "" : String(text);
+  assert.equal(value.includes(Z0), false);
+  assert.equal(value.includes(Z1), false);
+  assert.equal(value.includes(SEP), false);
+  assert.equal(/[\u200B\u200C\u200D\u2060\u2063\uFEFF]/.test(value), false);
+}
+
+async function boot({ html, config, landing, url, referrer } = {}) {
   const virtualConsole = new VirtualConsole();
   virtualConsole.on("jsdomError", (err) => {
     if (String(err && err.message || err).includes("requestSubmit")) return;
     throw err;
   });
-  const dom = new JSDOM(html || page(), {
+  const domOptions = {
     url: url || "https://www.jyins.com/contact/",
-    referrer: "https://www.google.com/",
     pretendToBeVisual: true,
     runScripts: "dangerously",
     virtualConsole,
-  });
+  };
+  if (referrer) domOptions.referrer = referrer;
+  else if (referrer === undefined) domOptions.referrer = "https://www.google.com/";
+  const dom = new JSDOM(html || page(), domOptions);
   const { window } = dom;
   window.TextEncoder = TextEncoder;
   window.TextDecoder = TextDecoder;
@@ -103,7 +113,7 @@ async function boot({ html, config, landing, url } = {}) {
 async function readBeacons(beacons, expectedUrl = "https://tr.junj.cc/cj") {
   return beacons
     .filter((b) => b.url === expectedUrl)
-    .map((b) => ({ text: b.text, params: new URLSearchParams(b.text) }));
+    .map((b) => ({ url: b.url, text: b.text, params: new URLSearchParams(b.text) }));
 }
 
 function formOf(window) {
@@ -125,7 +135,7 @@ test("广告落地页隐写长度会超过留言 maxlength，也会超过 1800 �
   assert.ok(payload.length > 400, "零宽隐写应长于常见 textarea maxlength");
 });
 
-test("点击提交不改留言，信标保留全文和跟踪字段", async () => {
+test("点击提交在访客原文后追加可见来源块，信标保留跟踪字段", async () => {
   const landing = longLanding();
   const raw = JSON.stringify(landing);
   const { window, beacons } = await boot({ landing });
@@ -140,19 +150,23 @@ test("点击提交不改留言，信标保留全文和跟踪字段", async () =>
   });
   button.click();
   assert.equal(submitFired, true);
-  assert.equal(message.value, original);
-  assert.equal(seenAtBubble, original);
+  assert.ok(message.value.startsWith(original));
+  assert.ok(message.value.includes("\n\n—— 来源信息 ——\n来源：付费投放（adwords/ppc）\n"));
+  assert.equal(message.value.indexOf("—— 来源信息 ——"), message.value.lastIndexOf("—— 来源信息 ——"));
+  assert.equal(seenAtBubble, message.value);
   assert.equal(message.validity.tooLong, false);
-  assert.ok(message.value.length <= 400);
+  assert.ok(message.value.length > original.length);
+  assert.ok(message.value.length <= original.length + 500);
+  assertNoHidden(message.value);
 
   const hits = await readBeacons(beacons);
   assert.equal(hits.length, 1);
   const p = hits[0].params;
-  assert.equal(p.get("your-message"), original);
+  assert.equal(p.get("your-message"), message.value);
   assert.equal(p.get("your-name"), "张三");
   assert.equal(p.get("your-tel"), "1012777");
   assert.equal(p.get("_wpcf7"), "6");
-  assert.equal(p.get("form_source"), "lsm-v5.7");
+  assert.equal(p.get("form_source"), "lsm-v5.8");
   assert.equal(p.get("LSM_landing"), raw);
   assert.equal(p.get("page_language"), "zh-cn");
   assert.equal(p.get("LS_IP"), "203.0.113.8");
@@ -166,12 +180,50 @@ test("点击提交不改留言，信标保留全文和跟踪字段", async () =>
   const touches = JSON.parse(p.get("LSM_touches"));
   assert.ok(Array.isArray(touches) && touches.length >= 1);
   assert.equal(hits[0].text.includes("[trimmed by lsm-v5]"), false);
-  assert.equal(p.get("your-message").includes(Z0), false);
-  assert.equal(p.get("your-message").includes(SEP), false);
-  assert.equal(p.get("your-message").includes(landing.urlFull), false);
+  assertNoHidden(p.get("your-message"));
 });
 
-test("超过 1800 字的真实留言原样进入信标", async () => {
+test("直接访问加 utm_source 的可见块与历史邮件格式一致", async () => {
+  const href = "https://www.grlgroup.com/grl-dness5-s8j-battery-fuse-link/?utm_source=chatgpt.com";
+  const { window, beacons } = await boot({
+    url: href,
+    referrer: "",
+    html: page({ maxlength: "" }),
+  });
+  const { form, message } = formOf(window);
+  const original = "Hello Team,\nPlease provide your quotation.";
+  message.value = original;
+  form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  const block = [
+    "",
+    "",
+    "—— 来源信息 ——",
+    "来源：直接访问（(direct)）",
+    "首落地页：" + href,
+    "当前页面：" + href,
+    "—— 广告参数 ——",
+    "UTM来源：chatgpt.com",
+  ].join("\n");
+  assert.equal(message.value, original + block);
+  assert.equal(message.value.indexOf(original), 0);
+  assertNoHidden(message.value);
+  const hits = await readBeacons(beacons);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].url, "https://tr.junj.cc/cj");
+  const p = hits[0].params;
+  assert.equal(p.get("your-message"), original + block);
+  assert.equal(p.get("form_source"), "lsm-v5.8");
+  assert.equal(p.get("LSM_client_source_type"), "直接访问");
+  assert.equal(p.get("LSM_client_source_medium"), "(direct)");
+  assert.equal(p.get("utm_source"), "chatgpt.com");
+  assert.ok(p.get("LSM_landing"));
+  assert.ok(p.get("visitor_id"));
+  assert.ok(p.get("session_id"));
+  assert.equal(hits[0].text.includes("[trimmed by lsm-v5]"), false);
+  assertNoHidden(p.get("your-message"));
+});
+
+test("超过 1800 字的真实留言仍完整进入信标，并在末尾带来源块", async () => {
   const landing = longLanding();
   const { window, beacons } = await boot({
     html: page({ maxlength: "" }),
@@ -182,16 +234,18 @@ test("超过 1800 字的真实留言原样进入信标", async () => {
   assert.ok(original.length > 1800);
   message.value = original;
   form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
-  assert.equal(message.value, original);
+  assert.ok(message.value.startsWith(original));
+  assert.ok(message.value.includes("\n\n—— 来源信息 ——\n"));
+  assertNoHidden(message.value);
   const hits = await readBeacons(beacons);
   assert.equal(hits.length, 1);
-  assert.equal(hits[0].params.get("your-message"), original);
+  assert.equal(hits[0].params.get("your-message"), message.value);
   assert.equal(hits[0].text.includes("[trimmed by lsm-v5]"), false);
-  assert.equal(hits[0].params.get("form_source"), "lsm-v5.7");
+  assert.equal(hits[0].params.get("form_source"), "lsm-v5.8");
   assert.ok(hits[0].params.get("LSM_landing").includes("campaignid=23324308508"));
 });
 
-test("字段里已有的零宽隐写会在提交前剥掉，maxlength 不再挡住发送", async () => {
+test("字段里已有的零宽隐写会在提交前剥掉，再写可见来源块，maxlength 不再挡住发送", async () => {
   const landing = longLanding();
   const { window, beacons } = await boot({
     html: page({ maxlength: "80", novalidate: false }),
@@ -210,16 +264,48 @@ test("字段里已有的零宽隐写会在提交前剥掉，maxlength 不再挡�
     seenAtSubmit = message.value;
   });
   button.click();
-  assert.equal(message.value, original);
-  assert.equal(seenAtSubmit, original);
-  assert.ok(message.value.length <= Number(message.getAttribute("maxlength")));
+  assert.ok(message.value.startsWith(original));
+  assert.ok(message.value.includes("\n\n—— 来源信息 ——\n来源："));
+  assert.equal(seenAtSubmit, message.value);
+  assert.equal(message.validity.tooLong, false);
   assert.equal(submitFired, true);
+  assertNoHidden(message.value);
   const hits = await readBeacons(beacons);
   assert.equal(hits.length, 1);
-  assert.equal(hits[0].params.get("your-message"), original);
+  assert.equal(hits[0].params.get("your-message"), message.value);
+  assertNoHidden(hits[0].params.get("your-message"));
 });
 
-test("已追加的可见来源块会还原，普通留言里的相同字样保留", async () => {
+test("访客原文本身超过 maxlength 时不追加来源块，也不放宽 maxlength", async () => {
+  const landing = longLanding();
+  const { window, beacons } = await boot({
+    html: page({ maxlength: "8", novalidate: false }),
+    landing,
+  });
+  const { form, message, button } = formOf(window);
+  const original = "这句话已经超过八个字";
+  message.value = original;
+  let submitFired = false;
+  form.addEventListener("submit", () => {
+    submitFired = true;
+  });
+  button.click();
+  assert.equal(message.value, original);
+  assert.equal(message.getAttribute("maxlength"), "8");
+  assert.equal(message.value.includes("—— 来源信息 ——"), false);
+  const hits = await readBeacons(beacons);
+  // jsdom 会在校验失败时仍派发 submit。浏览器无 novalidate 时不会派发，因此没有信标。
+  // 无论哪一种，留言都保持访客原文，信标若发出也不带来源块。
+  if (submitFired) {
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].params.get("your-message"), original);
+    assertNoHidden(hits[0].params.get("your-message"));
+  } else {
+    assert.equal(hits.length, 0);
+  }
+});
+
+test("已有的可见来源块保留且不重复追加，正文里的相同字样也不被改写", async () => {
   const landing = longLanding();
   const visible =
     "\n\n—— 来源信息 ——\n来源：付费投放（adwords/ppc）\n活动：23324308508\n首落地页：https://www.jyins.com/x\n当前页面：https://www.jyins.com/contact/";
@@ -229,9 +315,10 @@ test("已追加的可见来源块会还原，普通留言里的相同字样保�
     const original = "请看参数后再联系我。";
     message.value = original + visible;
     form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
-    assert.equal(message.value, original);
+    assert.equal(message.value, original + visible);
+    assert.equal(message.value.split("—— 来源信息 ——").length, 2);
     const hits = await readBeacons(beacons);
-    assert.equal(hits[0].params.get("your-message"), original);
+    assert.equal(hits[0].params.get("your-message"), original + visible);
   }
   {
     const { window, beacons } = await boot({ html: page({ maxlength: "" }), landing });
@@ -245,24 +332,32 @@ test("已追加的可见来源块会还原，普通留言里的相同字样保�
   }
 });
 
-test("stega=false 也不会把来源块写进留言", async () => {
+test("无论 stega 开关，提交都写可见来源块，不写零宽", async () => {
   const landing = longLanding();
-  const { window, beacons } = await boot({ config: { stega: false }, landing });
-  const { form, message } = formOf(window);
   const original = "只想留一句真实需求。";
-  message.value = original;
-  form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
-  assert.equal(message.value, original);
-  const hits = await readBeacons(beacons);
-  assert.equal(hits[0].params.get("your-message"), original);
-  assert.equal(hits[0].params.get("your-message").includes("—— 来源信息 ——"), false);
-  assert.equal(hits[0].params.get("form_source"), "lsm-v5.7");
+  for (const config of [{}, { stega: false }, { stega: true }]) {
+    const { window, beacons } = await boot({
+      config,
+      landing,
+      html: page({ maxlength: "" }),
+    });
+    const { form, message } = formOf(window);
+    message.value = original;
+    form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    assert.ok(message.value.startsWith(original));
+    assert.ok(message.value.includes("\n\n—— 来源信息 ——\n来源：付费投放（adwords/ppc）\n"));
+    assertNoHidden(message.value);
+    const hits = await readBeacons(beacons);
+    assert.equal(hits[0].params.get("your-message"), message.value);
+    assert.equal(hits[0].params.get("form_source"), "lsm-v5.8");
+    assertNoHidden(hits[0].params.get("your-message"));
+  }
 });
 
-test("调试按钮注入隐写后，真正提交仍还原原文", async () => {
+test("调试按钮注入隐写后，真正提交改回可见来源块", async () => {
   const landing = longLanding();
   const { window, beacons } = await boot({ config: { debug: true }, landing, html: page({ maxlength: "" }) });
-  const { form, message, button } = formOf(window);
+  const { message, button } = formOf(window);
   const original = "调试后也必须是这句。";
   message.value = original;
   const injectBtn = [...window.document.querySelectorAll("button")].find((b) => (b.textContent || "").includes("内部隐写"));
@@ -271,10 +366,13 @@ test("调试按钮注入隐写后，真正提交仍还原原文", async () => {
   assert.ok(message.value.includes(SEP));
   assert.ok(message.value.length > original.length + 100);
   button.click();
-  assert.equal(message.value, original);
+  assert.ok(message.value.startsWith(original));
+  assert.ok(message.value.includes("\n\n—— 来源信息 ——\n来源："));
+  assertNoHidden(message.value);
   const hits = await readBeacons(beacons);
   assert.equal(hits.length, 1);
-  assert.equal(hits[0].params.get("your-message"), original);
+  assert.equal(hits[0].params.get("your-message"), message.value);
+  assertNoHidden(hits[0].params.get("your-message"));
 });
 
 test("另一个超长字段也不会被打上截断标记", async () => {
@@ -289,12 +387,14 @@ test("另一个超长字段也不会被打上截断标记", async () => {
   message.value = msg;
   content.value = longContent;
   form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
-  assert.equal(message.value, msg);
+  assert.ok(message.value.startsWith(msg));
+  assert.ok(message.value.includes("\n\n—— 来源信息 ——\n"));
   assert.equal(content.value, longContent);
   const hits = await readBeacons(beacons);
-  assert.equal(hits[0].params.get("your-message"), msg);
+  assert.equal(hits[0].params.get("your-message"), message.value);
   assert.equal(hits[0].params.get("your-content"), longContent);
   assert.equal(hits[0].text.includes("[trimmed by lsm-v5]"), false);
+  assertNoHidden(message.value);
 });
 
 test("解码器仍能解出零宽载荷", async () => {
