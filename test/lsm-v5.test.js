@@ -402,3 +402,111 @@ test("解码器仍能解出零宽载荷", async () => {
   const decoded = window.__LSM_decode("前缀" + encZ(JSON.stringify({ 来源类型: "付费投放" })));
   assert.equal(JSON.stringify(decoded), JSON.stringify({ 来源类型: "付费投放" }));
 });
+
+function jyinsPage() {
+  return `<!DOCTYPE html><html lang="zh-CN"><body>
+    <div id="header_2_search">
+      <form class="header_2_search_form d-flex h-50 w-100 me-0 ms-auto justify-content-end" action="/?">
+        <input class="form-control" type="text" placeholder="search" name="s" value="">
+        <input type="hidden" name="post_type" value="product">
+        <button class="btn btn-secondary" type="submit"><i class="bi bi-search"></i></button>
+      </form>
+    </div>
+    <form class="wpcf7-form" id="cf7" action="/contact/#wpcf7-f6-o1" method="post" novalidate>
+      <input type="hidden" name="_wpcf7" value="6">
+      <input type="text" name="your-name" value="">
+      <input type="email" name="your-email" value="">
+      <textarea name="content" maxlength="200000"></textarea>
+      <button type="submit">Send</button>
+    </form>
+  </body></html>`;
+}
+
+function jyinsOf(window) {
+  const search = window.document.querySelector("form.header_2_search_form");
+  const inquiry = window.document.querySelector("form.wpcf7-form");
+  return {
+    search,
+    inquiry,
+    searchButton: search.querySelector('button[type="submit"]'),
+    searchIcon: search.querySelector("i"),
+    message: inquiry.querySelector('textarea[name="content"]'),
+    inquiryButton: inquiry.querySelector('button[type="submit"]'),
+  };
+}
+
+const JYINS_URL = "https://www.jyins.com/2000w-pure-sine-wave-inverter/";
+
+test("点击产品搜索按钮不上报询盘，也不改页面上的留言", async () => {
+  const draft = "先写着，还没发送。";
+  for (const click of ["button", "icon"]) {
+    const { window, beacons } = await boot({
+      html: jyinsPage(),
+      url: JYINS_URL,
+      landing: longLanding(),
+    });
+    const { searchButton, searchIcon, message } = jyinsOf(window);
+    message.value = draft;
+    (click === "icon" ? searchIcon : searchButton).click();
+    const hits = await readBeacons(beacons);
+    assert.deepEqual(hits.map((h) => h.params.get("LSM_client_fp")), [], click);
+    assert.equal(message.value, draft, click);
+    assert.equal(message.value.includes("—— 来源信息 ——"), false, click);
+    assertNoHidden(message.value);
+  }
+});
+
+test("提交产品搜索表单不上报询盘", async () => {
+  const draft = "先写着，还没发送。";
+  const { window, beacons } = await boot({
+    html: jyinsPage(),
+    url: JYINS_URL,
+    landing: longLanding(),
+  });
+  const { search, message } = jyinsOf(window);
+  message.value = draft;
+  const fired = search.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  assert.equal(fired, true);
+  const hits = await readBeacons(beacons);
+  assert.deepEqual(hits.map((h) => h.params.get("LSM_client_fp")), []);
+  assert.equal(message.value, draft);
+  assert.equal(message.value.includes("—— 来源信息 ——"), false);
+});
+
+test("同一页真实询盘的点击和提交仍上报，并把可见来源块写回留言", async () => {
+  const landing = longLanding();
+  const original = "需要一台 2000W 逆变器，请报价。";
+  for (const via of ["click", "submit"]) {
+    const { window, beacons } = await boot({
+      html: jyinsPage(),
+      url: JYINS_URL,
+      landing,
+    });
+    const { searchButton, inquiry, message, inquiryButton } = jyinsOf(window);
+    message.value = "搜索前的草稿";
+    searchButton.click();
+    assert.equal(message.value, "搜索前的草稿");
+    message.value = original;
+    inquiry.querySelector('[name="your-name"]').value = "张三";
+    inquiry.querySelector('[name="your-email"]').value = "a@example.com";
+    if (via === "click") inquiryButton.click();
+    else inquiry.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    assert.ok(message.value.startsWith(original), via);
+    assert.ok(message.value.includes("\n\n—— 来源信息 ——\n来源：付费投放（adwords/ppc）\n"), via);
+    assert.equal(message.value.indexOf("—— 来源信息 ——"), message.value.lastIndexOf("—— 来源信息 ——"), via);
+    assertNoHidden(message.value);
+    const hits = await readBeacons(beacons);
+    assert.equal(hits.length, 1, via);
+    const p = hits[0].params;
+    assert.equal(p.get("content"), message.value, via);
+    assert.equal(p.get("your-name"), "张三", via);
+    assert.equal(p.get("your-email"), "a@example.com", via);
+    assert.equal(p.get("form_source"), "lsm-v5.8", via);
+    assert.equal(p.get("post_type"), null, via);
+    assert.equal(p.get("LSM_client_fp").includes("post_type=product"), false, via);
+    assert.ok(p.get("LSM_landing"), via);
+    assert.ok(p.get("visitor_id"), via);
+    assertNoHidden(p.get("content"));
+    assert.equal(hits[0].text.includes("[trimmed by lsm-v5]"), false);
+  }
+});
