@@ -61,7 +61,16 @@ function assertNoHidden(text) {
   assert.equal(/[\u200B\u200C\u200D\u2060\u2063\uFEFF]/.test(value), false);
 }
 
-async function boot({ html, config, landing, url, referrer } = {}) {
+function dumpStorage(window) {
+  const out = {};
+  for (let i = 0; i < window.localStorage.length; i++) {
+    const key = window.localStorage.key(i);
+    out[key] = window.localStorage.getItem(key);
+  }
+  return out;
+}
+
+async function boot({ html, config, landing, url, referrer, storage } = {}) {
   const virtualConsole = new VirtualConsole();
   virtualConsole.on("jsdomError", (err) => {
     if (String(err && err.message || err).includes("requestSubmit")) return;
@@ -100,6 +109,11 @@ async function boot({ html, config, landing, url, referrer } = {}) {
     if (u.includes("trace")) return { ok: true, text: async () => "fl=1\nip=203.0.113.8\n" };
     return { ok: true, json: async () => ({ ip: "203.0.113.8" }), text: async () => "" };
   };
+  if (storage) {
+    for (const [key, value] of Object.entries(storage)) {
+      window.localStorage.setItem(key, value);
+    }
+  }
   if (landing) window.localStorage.setItem("lsm_first_landing", JSON.stringify(landing));
   window.eval(SCRIPT);
   if (window.document.readyState === "loading") {
@@ -667,4 +681,118 @@ test("同一页真实询盘的点击和提交仍上报，并把可见来源块�
     assertNoHidden(p.get("content"));
     assert.equal(hits[0].text.includes("[trimmed by lsm-v5]"), false);
   }
+});
+
+async function replayVisits(steps) {
+  let storage = {};
+  let last = null;
+  for (const step of steps) {
+    last = await boot({
+      html: page({ maxlength: "" }),
+      url: step.url,
+      referrer: step.referrer,
+      storage,
+    });
+    storage = dumpStorage(last.window);
+  }
+  return last;
+}
+
+test("先自然搜索，后来广告点击，最后直接打开并提交：留言来源写成直接访问（付费投放）", async () => {
+  const home = "https://www.floworkvalve.com/";
+  const paidGlobe = "https://www.floworkvalve.com/product_category/globe-valve/?gad_source=1&gad_campaignid=20681053889&gclid=test-gclid-globe";
+  const paidBall = "https://www.floworkvalve.com/product_category/ball-valve/?gad_source=1&gad_campaignid=24475354474&gclid=test-gclid-ball";
+  const paidBallTranslated = paidBall + "#googtrans(en|es)";
+  const directBall = "https://www.floworkvalve.com/product_category/ball-valve/";
+  const { window, beacons } = await replayVisits([
+    { url: home, referrer: "https://www.google.com/" },
+    { url: paidGlobe, referrer: "https://www.google.com/" },
+    { url: paidBall, referrer: "https://www.google.com/" },
+    { url: paidBallTranslated, referrer: "https://www.google.com/" },
+    { url: directBall, referrer: "" },
+  ]);
+  const { form, message } = formOf(window);
+  const original = "Necesito cotizacion de valvulas.";
+  message.value = original;
+  form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  const block = [
+    "",
+    "",
+    "—— 来源信息 ——",
+    "来源：直接访问（付费投放）",
+    "首落地页：" + home,
+    "当前页面：" + directBall,
+  ].join("\n");
+  assert.equal(message.value, original + block);
+  assert.equal(message.value.includes("来源：自然搜索"), false);
+  assert.equal(message.value.includes("...[来源信息截断]"), false);
+  assertNoHidden(message.value);
+  const hits = await readBeacons(beacons);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].params.get("your-message"), original + block);
+  const landing = JSON.parse(hits[0].params.get("LSM_landing"));
+  assert.equal(landing.type, "自然搜索");
+  assert.equal(landing.urlFull, home);
+  const touches = JSON.parse(hits[0].params.get("LSM_touches"));
+  assert.ok(touches.some((touch) => String(touch[1]).includes("gclid=test-gclid-ball")));
+  assert.ok(touches.some((touch) => String(touch[1]).split("#")[0].split("?")[0] === directBall));
+});
+
+test("先自然搜索，之后直接打开并提交：留言来源写成直接访问（自然搜索）", async () => {
+  const home = "https://www.floworkvalve.com/";
+  const directPage = "https://www.floworkvalve.com/product_category/ball-valve/";
+  const { window } = await replayVisits([
+    { url: home, referrer: "https://www.google.com/" },
+    { url: directPage, referrer: "" },
+  ]);
+  const { form, message } = formOf(window);
+  const original = "Quiero una cotizacion.";
+  message.value = original;
+  form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  const block = [
+    "",
+    "",
+    "—— 来源信息 ——",
+    "来源：直接访问（自然搜索）",
+    "首落地页：" + home,
+    "当前页面：" + directPage,
+  ].join("\n");
+  assert.equal(message.value, original + block);
+  assert.equal(message.value.includes("来源：自然搜索（www.google.com）"), false);
+  assertNoHidden(message.value);
+});
+
+test("30 天前的付费点击不会把这次直接提交写成直接访问（付费投放）", async () => {
+  const home = "https://www.floworkvalve.com/";
+  const paid = "https://www.floworkvalve.com/product_category/ball-valve/?gad_source=1&gclid=test-gclid-old";
+  const direct = "https://www.floworkvalve.com/contact/";
+  const old = Date.now() - 40 * 864e5;
+  const { window } = await boot({
+    html: page({ maxlength: "" }),
+    url: direct,
+    referrer: "",
+    storage: {
+      lsm_first_landing: JSON.stringify({
+        ts: new Date(old).toISOString(),
+        ref: "https://www.google.com/",
+        urlFull: home,
+        type: "自然搜索",
+        medium: "www.google.com",
+        campaign: "",
+        adId: "",
+      }),
+      lsm_touches: JSON.stringify([
+        [old, home, "https://www.google.com/"],
+        [old + 60000, paid, "https://www.google.com/"],
+      ]),
+    },
+  });
+  const { form, message } = formOf(window);
+  const original = "Solo una consulta.";
+  message.value = original;
+  form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  assert.ok(message.value.includes("\n\n—— 来源信息 ——\n来源：自然搜索（www.google.com）\n"));
+  assert.equal(message.value.includes("直接访问（付费投放）"), false);
+  assert.ok(message.value.startsWith(original));
+  assertNoHidden(message.value);
 });
