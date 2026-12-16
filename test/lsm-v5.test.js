@@ -155,8 +155,13 @@ test("点击提交在访客原文后追加可见来源块，信标保留跟踪�
   assert.equal(message.value.indexOf("—— 来源信息 ——"), message.value.lastIndexOf("—— 来源信息 ——"));
   assert.equal(seenAtBubble, message.value);
   assert.equal(message.validity.tooLong, false);
-  assert.ok(message.value.length > original.length);
-  assert.ok(message.value.length <= original.length + 500);
+  assert.ok(message.value.length > original.length + 500);
+  assert.equal(message.value.slice(0, original.length), original);
+  assert.ok(message.value.slice(original.length).startsWith("\n\n—— 来源信息 ——"));
+  assert.ok(message.value.includes("首落地页：" + landing.urlFull));
+  assert.ok(message.value.includes("当前页面：https://www.jyins.com/contact/"));
+  assert.ok(message.value.includes("gclid：" + new URL(landing.urlFull).searchParams.get("gclid")));
+  assert.equal(message.value.includes("...[来源信息截断]"), false);
   assertNoHidden(message.value);
 
   const hits = await readBeacons(beacons);
@@ -274,6 +279,159 @@ test("字段里已有的零宽隐写会在提交前剥掉，再写可见来源�
   assert.equal(hits.length, 1);
   assert.equal(hits[0].params.get("your-message"), message.value);
   assertNoHidden(hits[0].params.get("your-message"));
+});
+
+const PARAM_LABELS = {
+  campaignid: "广告系列ID",
+  adgroupid: "广告组ID",
+  keyword: "关键词",
+  matchtype: "匹配类型",
+  devicemodel: "设备型号",
+  device: "设备",
+  loc_physical_ms: "地理位置代码",
+  campaignname: "活动名称",
+  groupnname: "广告组名称",
+  gad_source: "gad_source",
+  gad_campaignid: "gad_campaignid",
+  gclid: "gclid",
+  utm_source: "UTM来源",
+  utm_medium: "UTM媒介",
+  utm_campaign: "UTM活动",
+  utm_term: "UTM关键词",
+  utm_content: "UTM内容",
+};
+const PARAM_EXPLAIN = {
+  matchtype: { p: "精确匹配", e: "精确匹配", b: "广泛匹配" },
+  device: { m: "移动", c: "电脑", t: "平板" },
+  loc_physical_ms: { "1000010": "中国" },
+  gad_source: { "1": "Google标准广告流量" },
+};
+const PICK_ORDER = Object.keys(PARAM_LABELS);
+
+function visibleSourceBlock(landing, pageUrl) {
+  const params = new URL(landing.urlFull).searchParams;
+  const lines = ["", "", "—— 来源信息 ——", `来源：${landing.type}（${landing.medium}）`];
+  if (landing.campaign) lines.push(`活动：${landing.campaign}`);
+  if (landing.adId) lines.push(`广告ID：${landing.adId}`);
+  lines.push(`首落地页：${landing.urlFull}`, `当前页面：${pageUrl}`);
+  const paramLines = [];
+  for (const key of PICK_ORDER) {
+    const val = params.get(key);
+    if (val == null || val === "") continue;
+    const exp = PARAM_EXPLAIN[key] && PARAM_EXPLAIN[key][val];
+    paramLines.push(`${PARAM_LABELS[key]}：${val}${exp ? `（${exp}）` : ""}`);
+  }
+  if (paramLines.length) lines.push("—— 广告参数 ——", ...paramLines);
+  return lines.join("\n");
+}
+
+test("超出来源块上限时仍写入完整当前页面和广告参数，原文不截，maxlength 放宽到能提交", async () => {
+  const gclid = "Cj0KCQjw" + "C".repeat(120);
+  const params = new URLSearchParams({
+    campaignid: "23324308508",
+    keyword: "fusible batterie",
+    gclid,
+    gad_source: "1",
+  });
+  const urlFull = "https://fr.grlgroup.com/produits/fusible-batterie/?" + params.toString();
+  const pageUrl = "https://fr.grlgroup.com/contact/devis-SENTINEL/";
+  const landing = {
+    ts: new Date().toISOString(),
+    ref: "https://www.google.com/",
+    urlFull,
+    type: "付费投放",
+    medium: "adwords/ppc",
+    campaign: "23324308508",
+    adId: "gclid:" + gclid,
+  };
+  const original = "开头必须保留。\n请寄一份报价。\n结尾这句也不能少。".repeat(40);
+  assert.ok(original.length > 500, "原文本身要长过旧的来源块上限，避免测试只覆盖短留言");
+  const block = visibleSourceBlock(landing, pageUrl);
+  assert.ok(block.length > 500);
+  assert.ok(block.includes("devis-SENTINEL"));
+  const { window, beacons } = await boot({
+    html: page({ maxlength: String(original.length), novalidate: false }),
+    landing,
+    url: pageUrl,
+  });
+  const { form, message, button } = formOf(window);
+  message.value = original;
+  let submitFired = false;
+  form.addEventListener("submit", () => {
+    submitFired = true;
+  });
+  button.click();
+  assert.equal(submitFired, true);
+  assert.equal(message.value, original + block);
+  assert.equal(message.value.includes("...[来源信息截断]"), false);
+  assert.equal(message.value.includes("[trimmed by lsm-v5]"), false);
+  assert.equal(message.getAttribute("maxlength"), String(message.value.length));
+  assert.equal(message.validity.tooLong, false);
+  assertNoHidden(message.value);
+  const hits = await readBeacons(beacons);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].params.get("your-message"), original + block);
+  assertNoHidden(hits[0].params.get("your-message"));
+});
+
+test("来源块不到 500 字时被放下的广告参数也要完整出现", async () => {
+  const params = {
+    campaignid: "23324308508",
+    adgroupid: "188861888385",
+    keyword: "battery fuse",
+    matchtype: "p",
+    devicemodel: "iPhone",
+    device: "m",
+    loc_physical_ms: "1000010",
+    campaignname: "FR Brand",
+    groupnname: "Fuses",
+    gad_source: "1",
+    gad_campaignid: "23324308508",
+    gclid: "Cj0KCQjwshort",
+    utm_source: "google",
+    utm_medium: "cpc",
+    utm_campaign: "fr-brand",
+    utm_term: "fusible",
+    utm_content: "ad-1",
+  };
+  const urlFull = "https://fr.grlgroup.com/produits/fusible/?" + new URLSearchParams(params).toString();
+  const pageUrl = "https://fr.grlgroup.com/contact/";
+  const landing = {
+    ts: new Date().toISOString(),
+    ref: "https://www.google.com/",
+    urlFull,
+    type: "付费投放",
+    medium: "adwords/ppc",
+    campaign: params.campaignid,
+    adId: "gclid:" + params.gclid,
+  };
+  const original = "Bonjour, merci d'envoyer un devis.";
+  const block = visibleSourceBlock(landing, pageUrl);
+  assert.ok(block.includes("UTM内容：ad-1"));
+  assert.ok(block.includes("匹配类型：p（精确匹配）"));
+  assert.ok(block.includes("设备：m（移动）"));
+  assert.ok(block.includes("地理位置代码：1000010（中国）"));
+  const { window, beacons } = await boot({
+    html: page({ maxlength: String(original.length), novalidate: false }),
+    landing,
+    url: pageUrl,
+  });
+  const { form, message, button } = formOf(window);
+  message.value = original;
+  let submitFired = false;
+  form.addEventListener("submit", () => {
+    submitFired = true;
+  });
+  button.click();
+  assert.equal(submitFired, true);
+  assert.equal(message.value, original + block);
+  assert.equal(message.value.includes("...[来源信息截断]"), false);
+  assert.equal(message.getAttribute("maxlength"), String(message.value.length));
+  assert.equal(message.validity.tooLong, false);
+  assertNoHidden(message.value);
+  const hits = await readBeacons(beacons);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].params.get("your-message"), original + block);
 });
 
 test("访客原文本身超过 maxlength 时不追加来源块，也不放宽 maxlength", async () => {
